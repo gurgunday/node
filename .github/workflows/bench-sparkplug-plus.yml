@@ -1,0 +1,181 @@
+# Throwaway workflow, not meant for nodejs/node. It builds the Sparkplug+
+# commit and its parent on an x64 runner and times real CLIs with both.
+# It runs when this branch is pushed to a fork.
+name: Bench Sparkplug+
+
+on:
+  push:
+    branches:
+      - bench-sparkplug-plus
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  PYTHON_VERSION: '3.15'
+  CLANG_VERSION: '19'
+  # statelyai/xstate main on 2026-12-06. It type-checks with TypeScript 6,
+  # which is still the JavaScript implementation of the compiler.
+  XSTATE_SHA: 54e82ec4a5ce8a593482af3706b6e954e6e9320a
+  PNPM_VERSION: '11.8.0'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    if: github.repository != 'nodejs/node'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Parent of the Sparkplug+ commit.
+          - name: base
+            sha: d90d6baaba44e75a78c6ce4467b1dd8c6f49d967
+          # build: enable V8 Sparkplug+ with short builtin calls
+          - name: pr
+            sha: 99101400f293ab533ec17dd95ffb55f2f724899b
+    name: Build ${{ matrix.name }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    env:
+      CC: clang-19
+      CXX: clang++-19
+    steps:
+      # A push that only changes the timing steps reuses the binaries.
+      - name: Restore cached binary
+        id: cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          path: bin
+          key: bench-sparkplug-plus-${{ runner.os }}-${{ runner.arch }}-clang${{ env.CLANG_VERSION }}-${{ matrix.name }}-${{ matrix.sha }}
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        if: steps.cache.outputs.cache-hit != 'true'
+        with:
+          ref: ${{ matrix.sha }}
+          path: src
+          persist-credentials: false
+      - name: Install Clang ${{ env.CLANG_VERSION }} and Ninja
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y "clang-$CLANG_VERSION" ninja-build
+      - name: Set up Python ${{ env.PYTHON_VERSION }}
+        if: steps.cache.outputs.cache-hit != 'true'
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          allow-prereleases: true
+      - name: Build node
+        if: steps.cache.outputs.cache-hit != 'true'
+        working-directory: src
+        run: |
+          ./configure --ninja
+          ninja -C out/Release node
+          mkdir -p ../bin
+          cp out/Release/node "../bin/node-${{ matrix.name }}"
+      - name: Print version
+        run: bin/node-${{ matrix.name }} -p 'process.version + " " + process.arch'
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: node-${{ matrix.name }}
+          path: bin/node-${{ matrix.name }}
+          retention-days: 7
+
+  bench:
+    needs: build
+    name: Time CLIs with both binaries
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          pattern: node-*
+          path: bin
+          merge-multiple: true
+      - name: Check binaries
+        run: |
+          chmod +x bin/node-base bin/node-pr
+          base_flag=$(bin/node-base --v8-options | grep -A1 -- '--sparkplug-plus ' | tail -n 1 || true)
+          pr_flag=$(bin/node-pr --v8-options | grep -A1 -- '--sparkplug-plus ' | tail -n 1 || true)
+          {
+            echo '## Setup'
+            echo
+            echo '```'
+            lscpu | grep -E '^(Architecture|Model name|CPU\(s\))' || true
+            echo "node-base: $(bin/node-base -p 'process.version + " " + process.arch') |$base_flag"
+            echo "node-pr:   $(bin/node-pr -p 'process.version + " " + process.arch') |$pr_flag"
+            echo '```'
+            echo
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+          # The comparison is meaningless unless only the PR binary has it.
+          case "$pr_flag" in *'default: --sparkplug-plus'*) ;; *) echo 'Sparkplug+ is not on in node-pr'; exit 1 ;; esac
+          case "$base_flag" in *'default: --no-sparkplug-plus'*) ;; *) echo 'Sparkplug+ is unexpectedly on in node-base'; exit 1 ;; esac
+
+      # Benchmark CI measured this one at -1.68% on its x64 machine, so it
+      # shows whether this runner can resolve a difference of that size.
+      - name: Time npm --version
+        run: |
+          python3 .github/scripts/bench-interleave.py \
+            --name 'npm --version' --rounds 300 --warmup 3 \
+            --base bin/node-base --new bin/node-pr \
+            --json results/npm-version.json --summary "$GITHUB_STEP_SUMMARY" \
+            -- deps/npm/bin/npm-cli.js --version
+
+      - name: Install eslint
+        if: ${{ !cancelled() }}
+        working-directory: tools/eslint
+        run: ../../bin/node-base ../../deps/npm/bin/npm-cli.js ci --omit=dev
+      - name: Time eslint on lib
+        if: ${{ !cancelled() }}
+        run: |
+          python3 .github/scripts/bench-interleave.py \
+            --name 'eslint lib' --rounds 30 --warmup 1 \
+            --base bin/node-base --new bin/node-pr \
+            --json results/eslint-lib.json --summary "$GITHUB_STEP_SUMMARY" \
+            -- tools/eslint/node_modules/eslint/bin/eslint.js \
+               --max-warnings=0 --report-unused-disable-directives lib
+
+      - name: Check out xstate
+        if: ${{ !cancelled() }}
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          repository: statelyai/xstate
+          ref: ${{ env.XSTATE_SHA }}
+          path: xstate
+          persist-credentials: false
+      - name: Set up Node.js for installing xstate
+        if: ${{ !cancelled() }}
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1  # v7.1.0
+        with:
+          node-version-file: xstate/.node-version
+      - name: Install xstate dependencies
+        if: ${{ !cancelled() }}
+        working-directory: xstate
+        run: |
+          npm install --global "pnpm@$PNPM_VERSION"
+          pnpm install --frozen-lockfile
+          test -f node_modules/typescript/bin/tsc
+          echo "TypeScript $(../bin/node-base node_modules/typescript/bin/tsc --version)" | tee -a "$GITHUB_STEP_SUMMARY"
+      # A type error still means the whole project was checked, so a non-zero
+      # exit code is accepted as long as both binaries agree.
+      - name: Time tsc on xstate
+        if: ${{ !cancelled() }}
+        run: |
+          python3 .github/scripts/bench-interleave.py \
+            --name 'tsc on xstate' --rounds 15 --warmup 1 --allow-failure \
+            --base bin/node-base --new bin/node-pr --cwd xstate \
+            --json results/tsc-xstate.json --summary "$GITHUB_STEP_SUMMARY" \
+            -- node_modules/typescript/bin/tsc
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        if: ${{ !cancelled() }}
+        with:
+          name: results
+          path: results
+          if-no-files-found: warn
