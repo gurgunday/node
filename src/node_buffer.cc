@@ -39,6 +39,7 @@
 #include <stdint.h>
 #include <climits>
 #include <cstring>
+#include <span>
 #include "nbytes.h"
 
 #define THROW_AND_RETURN_UNLESS_BUFFER(env, obj)                            \
@@ -1195,29 +1196,87 @@ void IndexOfString(const FunctionCallbackInfo<Value>& args) {
       result >= search_end ? -1 : static_cast<int64_t>(result));
 }
 
-void IndexOfBuffer(const FunctionCallbackInfo<Value>& args) {
-  CHECK(args[1]->IsObject());
-  CHECK(args[2]->IsNumber());
-  CHECK(args[3]->IsInt32());
-  CHECK(args[4]->IsBoolean());
-  CHECK(args[5]->IsNumber());
+// The fast API's slow fallback must not convert or flatten strings either: it
+// uses the same unsupported lazy-deoptimization continuation as the fast
+// callbacks. Return a Smi sentinel so JavaScript calls the regular binding.
+void IndexOfStringFastFallback(const FunctionCallbackInfo<Value>& args) {
+  args.GetReturnValue().Set(-2);
+}
 
-  enum encoding enc = static_cast<enum encoding>(args[3].As<Int32>()->Value());
+int32_t FastIndexOfString(Local<Value>,
+                          Local<Value> buffer_obj,
+                          const FastOneByteString& needle,
+                          int64_t offset_i64,
+                          int32_t enc_i32,
+                          bool is_forward,
+                          int64_t end_i64) {
+  TRACK_V8_FAST_API_CALL("buffer.indexOfString");
+  if (enc_i32 != UTF8 && enc_i32 != LATIN1 && enc_i32 != ASCII) {
+    return -2;
+  }
+  if (!buffer_obj->IsArrayBufferView()) {
+    return -2;
+  }
+  Local<ArrayBufferView> abv = buffer_obj.As<ArrayBufferView>();
+  uint8_t stack_storage[64];
+  if (!abv->HasBuffer() && abv->ByteLength() > sizeof(stack_storage)) {
+    return -2;
+  }
+  std::span<uint8_t> haystack = abv->GetContents(stack_storage);
+  if (haystack.size() > static_cast<size_t>(INT32_MAX)) {
+    return -2;
+  }
 
-  Environment* env = Environment::GetCurrent(args);
-  THROW_AND_RETURN_UNLESS_BUFFER(env, args[0]);
-  THROW_AND_RETURN_UNLESS_BUFFER(env, args[1]);
-  ArrayBufferViewContents<char> haystack_contents(args[0]);
-  ArrayBufferViewContents<char> needle_contents(args[1]);
-  int64_t offset_i64 = args[2].As<Integer>()->Value();
-  bool is_forward = args[4]->IsTrue();
-  int64_t end_i64 = args[5].As<Integer>()->Value();
+  enum encoding enc = static_cast<enum encoding>(enc_i32);
+  const size_t needle_length = needle.length;
+  size_t offset;
+  size_t search_end;
+  double early_result;
+  if (!GetIndexOfSearchRange(haystack.size(),
+                             needle_length,
+                             offset_i64,
+                             end_i64,
+                             is_forward,
+                             enc,
+                             false,
+                             &offset,
+                             &search_end,
+                             &early_result)) {
+    return static_cast<int32_t>(early_result);
+  }
 
-  const char* haystack = haystack_contents.data();
-  const size_t haystack_length = haystack_contents.length();
-  const char* needle = needle_contents.data();
-  const size_t needle_length = needle_contents.length();
+  if (enc == UTF8) {
+    if (needle_length <= 16) {
+      uint8_t or_all = 0;
+      for (size_t i = 0; i < needle_length; i++) {
+        or_all |= static_cast<uint8_t>(needle.data[i]);
+      }
+      if ((or_all & 0x80) != 0) return -2;
+    } else if (!simdutf::validate_ascii(needle.data, needle_length)) {
+      return -2;
+    }
+  }
 
+  size_t result = nbytes::SearchString(
+      haystack.data(),
+      search_end,
+      reinterpret_cast<const uint8_t*>(needle.data),
+      needle_length,
+      offset,
+      is_forward);
+  return result >= search_end ? -1 : static_cast<int32_t>(result);
+}
+
+static CFunction fast_index_of_string(CFunction::Make(FastIndexOfString));
+
+int64_t IndexOfBufferImpl(const uint8_t* haystack,
+                          size_t haystack_length,
+                          const uint8_t* needle,
+                          size_t needle_length,
+                          int64_t offset_i64,
+                          enum encoding enc,
+                          bool is_forward,
+                          int64_t end_i64) {
   size_t offset;
   size_t search_end;
   double early_result;
@@ -1231,14 +1290,13 @@ void IndexOfBuffer(const FunctionCallbackInfo<Value>& args) {
                              &offset,
                              &search_end,
                              &early_result)) {
-    return args.GetReturnValue().Set(early_result);
+    return static_cast<int64_t>(early_result);
   }
 
   size_t result = search_end;
-
   if (enc == UCS2) {
     if (search_end < 2 || needle_length < 2) {
-      return args.GetReturnValue().Set(-1);
+      return -1;
     }
     result = nbytes::SearchString(reinterpret_cast<const uint16_t*>(haystack),
                                   search_end / 2,
@@ -1248,17 +1306,71 @@ void IndexOfBuffer(const FunctionCallbackInfo<Value>& args) {
                                   is_forward);
     result *= 2;
   } else {
-    result = nbytes::SearchString(reinterpret_cast<const uint8_t*>(haystack),
+    result = nbytes::SearchString(haystack,
                                   search_end,
-                                  reinterpret_cast<const uint8_t*>(needle),
+                                  needle,
                                   needle_length,
                                   offset,
                                   is_forward);
   }
-
-  args.GetReturnValue().Set(
-      result >= search_end ? -1 : static_cast<int64_t>(result));
+  return result >= search_end ? -1 : static_cast<int64_t>(result);
 }
+
+void IndexOfBuffer(const FunctionCallbackInfo<Value>& args) {
+  CHECK(args[1]->IsObject());
+  CHECK(args[2]->IsNumber());
+  CHECK(args[3]->IsInt32());
+  CHECK(args[4]->IsBoolean());
+  CHECK(args[5]->IsNumber());
+
+  Environment* env = Environment::GetCurrent(args);
+  THROW_AND_RETURN_UNLESS_BUFFER(env, args[0]);
+  THROW_AND_RETURN_UNLESS_BUFFER(env, args[1]);
+
+  ArrayBufferViewContents<uint8_t> haystack(args[0]);
+  ArrayBufferViewContents<uint8_t> needle(args[1]);
+  int64_t offset_i64 = args[2].As<Integer>()->Value();
+  enum encoding enc = static_cast<enum encoding>(args[3].As<Int32>()->Value());
+  bool is_forward = args[4]->IsTrue();
+  int64_t end_i64 = args[5].As<Integer>()->Value();
+
+  args.GetReturnValue().Set(IndexOfBufferImpl(haystack.data(),
+                                              haystack.length(),
+                                              needle.data(),
+                                              needle.length(),
+                                              offset_i64,
+                                              enc,
+                                              is_forward,
+                                              end_i64));
+}
+
+int64_t FastIndexOfBuffer(Local<Value>,
+                          Local<Value> haystack_obj,
+                          Local<Value> needle_obj,
+                          int64_t offset_i64,
+                          int32_t enc_i32,
+                          bool is_forward,
+                          int64_t end_i64) {
+  TRACK_V8_FAST_API_CALL("buffer.indexOfBuffer");
+  DCHECK(haystack_obj->IsArrayBufferView());
+  DCHECK(needle_obj->IsArrayBufferView());
+  alignas(uint16_t) uint8_t haystack_storage[64];
+  alignas(uint16_t) uint8_t needle_storage[64];
+  std::span<uint8_t> haystack =
+      haystack_obj.As<ArrayBufferView>()->GetContents(haystack_storage);
+  std::span<uint8_t> needle =
+      needle_obj.As<ArrayBufferView>()->GetContents(needle_storage);
+  return IndexOfBufferImpl(haystack.data(),
+                           haystack.size(),
+                           needle.data(),
+                           needle.size(),
+                           offset_i64,
+                           static_cast<enum encoding>(enc_i32),
+                           is_forward,
+                           end_i64);
+}
+
+static CFunction fast_index_of_buffer(CFunction::Make(FastIndexOfBuffer));
 
 int64_t IndexOfNumberImpl(Local<Value> buffer_obj,
                           const uint32_t needle,
@@ -2060,13 +2172,22 @@ void Initialize(Local<Object> target,
   SetFastMethodNoSideEffect(context, target, "compare", Compare, &fast_compare);
   SetMethodNoSideEffect(context, target, "compareOffset", CompareOffset);
   SetMethod(context, target, "fill", Fill);
-  SetMethodNoSideEffect(context, target, "indexOfBuffer", IndexOfBuffer);
+  SetFastMethodNoSideEffect(context,
+                            target,
+                            "indexOfBuffer",
+                            IndexOfBuffer,
+                            &fast_index_of_buffer);
   SetFastMethodNoSideEffect(context,
                             target,
                             "indexOfNumber",
                             SlowIndexOfNumber,
                             &fast_index_of_number);
   SetMethodNoSideEffect(context, target, "indexOfString", IndexOfString);
+  SetFastMethodNoSideEffect(context,
+                            target,
+                            "indexOfStringFast",
+                            IndexOfStringFastFallback,
+                            &fast_index_of_string);
 
   SetFastMethod(context,
                 target,
@@ -2154,9 +2275,12 @@ void RegisterExternalReferences(ExternalReferenceRegistry* registry) {
   registry->Register(CompareOffset);
   registry->Register(Fill);
   registry->Register(IndexOfBuffer);
+  registry->Register(fast_index_of_buffer);
   registry->Register(SlowIndexOfNumber);
   registry->Register(fast_index_of_number);
   registry->Register(IndexOfString);
+  registry->Register(IndexOfStringFastFallback);
+  registry->Register(fast_index_of_string);
 
   registry->Register(Swap16);
   registry->Register(fast_swap16);

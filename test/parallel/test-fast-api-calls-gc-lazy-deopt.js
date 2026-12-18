@@ -10,8 +10,13 @@ require('../common');
 const assert = require('assert');
 const zlib = require('zlib');
 
+const haystack = Buffer.from('http://example.com/');
+
 const cases = {
   'Buffer.byteLength': (s) => Buffer.byteLength(s, 'utf8'),
+  'Buffer.indexOf (utf8)': (s) => haystack.indexOf(s, 0, 'utf8'),
+  'Buffer.indexOf (latin1)': (s) => haystack.indexOf(s, 0, 'latin1'),
+  'Buffer.indexOf (ascii)': (s) => haystack.indexOf(s, 0, 'ascii'),
   'zlib.crc32': (s) => zlib.crc32(s),
   'zlib.crc32c': (s) => zlib.crc32c(s),
   'URL.canParse': (s) => URL.canParse(s),
